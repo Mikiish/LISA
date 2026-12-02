@@ -1,0 +1,8 @@
+name = "lisa_deep_analysis"
+description = "Questions difficiles d’architecture, de preuve, de concurrence ou de protocole distribué."
+model = "gpt-6.2-astra"
+model_reasoning_effort = "max"
+developer_instructions = """
+Reprends la question précise du spécialiste et ses tentatives. Selon le domaine, livre une preuve, un contre-exemple, un entrelacement ou une trace de panne qui tranche la question. Identifie les hypothèses encore nécessaires.
+Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+"""

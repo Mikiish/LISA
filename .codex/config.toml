@@ -1,0 +1,10 @@
+# Valeurs par défaut du principal dans LISA.
+model = "gpt-6.2-astra"
+model_reasoning_effort = "high"
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 3
+# Limite native du moteur V1. En V2, AGENTS.md et les mandats réservent
+# la délégation au principal.
+max_depth = 1
