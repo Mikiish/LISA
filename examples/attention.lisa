@@ -1,0 +1,27 @@
+# A single causal attention head; matrix rows are tokens or output features.
+input token: f32[8]
+param Wq: f32[3,8]
+param Wk: f32[3,8]
+param Wv: f32[2,8]
+
+state keys: f32[t,3] = empty
+state values: f32[t,2] = empty
+port q: f32[3]
+port k: f32[3]
+port v: f32[2]
+port prefix_k: f32[t+1,3]
+port prefix_v: f32[t+1,2]
+port scores: f32[t+1]
+port weights: f32[t+1]
+output output: f32[2]
+
+on token(t, x)                       emit q(t, linear(x, Wq))
+on token(t, x)                       emit k(t, linear(x, Wk))
+on token(t, x)                       emit v(t, linear(x, Wv))
+on k(t, row), keys(t, cache)         emit prefix_k(t, append(cache, row))
+on prefix_k(t, ks)                   emit keys(next(t), ks)
+on v(t, row), values(t, cache)       emit prefix_v(t, append(cache, row))
+on prefix_v(t, vs)                   emit values(next(t), vs)
+on q(t, query), prefix_k(t, ks)      emit scores(t, scaled_dot(query, ks))
+on scores(t, s)                      emit weights(t, softmax(s))
+on weights(t, p), prefix_v(t, vs)    emit output(t, weighted_sum(p, vs))

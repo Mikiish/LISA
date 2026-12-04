@@ -17,3 +17,5 @@ Alors maintenant, on y va. »
 L’agent principal applique automatiquement le skill `lisa-orchestrator` aux travaux non triviaux de recherche, conception, développement ou revue dans LISA. Lire [.agents/skills/lisa-orchestrator/SKILL.md](.agents/skills/lisa-orchestrator/SKILL.md) et utiliser les sous-agents natifs lorsque la spécialisation, le parallélisme ou une revue indépendante le justifie. Traiter directement les demandes simples. Soumettre toute modification critique d’architecture ou d’implémentation à une revue indépendante avant de la déclarer validée.
 
 Un sous-agent chargé d’une tâche bornée exécute son mandat et transmet ses dépendances et blocages au principal. Seul le principal délègue.
+
+Les agents actifs peuvent se consulter et se briefer directement dans les limites de leurs mandats. Le principal relaie les échanges si nécessaire et arbitre les changements de responsabilité ou de ressources. Pour un travail matériel, il précise le mode d’exécution permis et distribue les créneaux de calcul.
