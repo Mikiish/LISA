@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from .priority import leaf_instances
+
 
 class KernelError(ValueError):
     """A rejected event, scheduling decision, or terminal execution error."""
@@ -76,6 +78,7 @@ class Runtime:
         self._completed = {}
         self._refs = {}
         self._rules = {rule.name: rule for rule in program.rules}
+        self._focus_instances = leaf_instances(program)
         self._terminal_error = None
 
     @property
@@ -229,7 +232,7 @@ class Runtime:
              "shape": list(self.program.shape(rule.target, t + rule.advance))}
             for key, run, t, rule, args in self._ready()
         ]
-        return {
+        observation = {
             "observation": self.revision,
             "ready": ready,
             "idle": [worker for worker in self.workers if worker not in self._busy],
@@ -237,6 +240,11 @@ class Runtime:
             "runs": {run: {"status": self._status(state), "end": state.end,
                            "frontier": state.frontier} for run, state in self._runs.items()},
         }
+        if self._focus_instances:
+            observation["focus_instances"] = list(self._focus_instances)
+            for job in ready:
+                job["instance"] = ".".join(self._rules[job["rule"]].instance_path)
+        return observation
 
     def dispatch(self, observation, activation, worker):
         self._healthy()

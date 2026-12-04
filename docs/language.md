@@ -51,6 +51,84 @@ dernier cache se trouve à N. Une séquence vide dispose déjà de ses caches fi
 | `scaled_dot(q,K)` | `[H]`, `[T,H]` | `K q / sqrt(H)` de forme `[T]` |
 | `softmax(scores)` | `[T]` | probabilités sur les T positions |
 | `weighted_sum(p,V)` | `[T]`, `[T,D]` | `p V` de forme `[D]` |
+| `rms_norm(x,g)` | deux vecteurs de même longueur `D` | `y[i] = g[i] * x[i] / sqrt(sum(x[j]²)/D + 1e-5)` |
+| `concat(a,b)` | vecteurs de longueurs statiques `M`, `N` | les composantes de `a` puis de `b`, de forme `[M+N]` |
+| `add(a,b)`, `mul(a,b)` | deux tenseurs de même forme | somme ou produit terme à terme, de la même forme |
+| `silu(x)` | vecteur `[D]` | `x[i] / (1 + exp(-x[i]))`, de forme `[D]` |
+
+## Composants v0.2
+
+Un composant déclare une entrée de flux, une sortie, ses paramètres et, si nécessaire,
+des ports et états locaux. Son corps peut instancier d’autres composants du même fichier.
+Le compilateur connaît toutes les définitions avant de développer les instances.
+Il résout les noms dans les définitions et vérifie les signatures des primitives,
+les formes concrètes et les cycles événementiels sur le graphe effectivement développé.
+
+```lisa
+component Scale<D>
+  input x: f32[D]
+  param gain: f32[D]
+  output y: f32[D]
+  on x(t,a) emit y(t,mul(a,gain))
+end
+
+component Pair<V>
+  input x: f32[V]
+  param first: f32[V]
+  param second: f32[V]
+  port a: f32[V]
+  port b: f32[V]
+  output joined: f32[2*V]
+  instance left = Scale<V>(x=x,gain=first) -> a
+  instance right = Scale<V>(x=x,gain=second) -> b
+  on a(t,u), b(t,v) emit joined(t,concat(u,v))
+end
+
+input token: f32[2]
+param a: f32[2]
+param b: f32[2]
+output out: f32[4]
+instance pair = Pair<2>(x=token,first=a,second=b) -> out
+```
+
+Les arguments entre chevrons sont positionnels. Au sommet, on fournit des entiers
+strictement positifs. Dans un corps, une dimension fixe peut aussi prendre la
+valeur d’un symbole formel ou du produit d’un entier positif par ce symbole,
+comme `2*V`. Les formes temporelles `t` et `t+1` conservent leur sens dans les
+types. Un composant sans dimensions omet les chevrons à la définition et à l’appel.
+
+Les raccordements entre parenthèses sont nommés. Chaque entrée ou paramètre
+formel reçoit exactement un nom du contexte appelant, de la forme requise.
+Le flux vient d’un port événementiel et chaque paramètre vient d’un paramètre.
+Deux instances peuvent partager le même paramètre. À droite de `->`, la cible
+est un `port` ou un `output` déjà déclaré dans le contexte appelant. La règle qui
+écrit la sortie du composant produit directement cette cible. Les états et ports
+privés sont qualifiés par le chemin d’instance. Deux instances distinctes ont
+chacune leur graine pour chaque état, à chaque inférence.
+
+Le développement conserve l’ordre source des règles et insère le corps à la
+ligne de l’instance. L’ordre de lancement reste déterminé par les dépendances
+et les décisions du pilote. Le noyau reçoit les règles primitives, les formes
+et les graines du graphe développé. Une règle exportée conserve son nom local,
+son composant, son chemin d’instance et le numéro de ligne de sa définition.
+Les appels récursifs, les producteurs multiples et les cycles au temps courant
+sont rejetés à la compilation. Une arête d’état vers `next(t)` permet la
+récurrence entre deux positions.
+
+### Trace de Pair sur un token
+
+Avec `token(0) = [2,3]`, `a = [1,2]` et `b = [4,1]`, les trois calculs
+suivants suffisent. Le tableau choisit une fin de `right` avant `left`.
+
+| Événement | Conséquence vérifiable |
+|---|---|
+| Le noyau admet `token(0)`. | Les deux multiplications ciblant `pair.a` et `pair.b` deviennent admissibles. |
+| La règle `y` de `pair.right` termine. | `pair.b(0) = [8,3]`. La concaténation attend encore `pair.a(0)`. |
+| La règle `y` de `pair.left` termine. | `pair.a(0) = [2,6]`. Les deux arguments de `concat` sont présents. |
+| La règle `joined` de `pair` termine. | `out(0) = [2,6,8,3]`. Le premier argument vient de `pair.a`, même si son résultat est arrivé en second. |
+
+Le programme contient trois règles et exécute trois tâches pour ce token.
+Le test des composants rejoue les deux ordres de fin des multiplications.
 
 ## Trace à la main sur deux tokens
 

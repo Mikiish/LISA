@@ -25,7 +25,11 @@ using Bytes = std::vector<char>;
 
 enum class Op : std::uint32_t {
     linear = 1, append, scaled_dot, softmax, weighted_sum, identity,
+    rms_norm, concat, add, mul, silu,
 };
+
+constexpr double rms_epsilon = 1e-5;
+constexpr double f32_overflow_midpoint = 0x1.ffffffp127;
 
 struct Tensor {
     Shape shape;
@@ -122,9 +126,38 @@ ggml_tensor *to_ggml(ggml_context *context, const Tensor &input) {
     return tensor;
 }
 
+bool rms_norm_needs_wide_intermediates(const Tensor &input) {
+    float largest = 0.0F;
+    for (const auto value : input.values) {
+        largest = std::max(largest, std::abs(value));
+    }
+    if (static_cast<double>(largest) * largest > std::numeric_limits<float>::max()) {
+        return true;
+    }
+    // Bound the divisor to detect normalized components near the subnormal range.
+    // The following multiplication by the gain can make these components significant.
+    const auto divisor_bound = std::max(1.0F, 2.0F * largest);
+    const auto cutoff = std::numeric_limits<float>::min() * divisor_bound;
+    return std::ranges::any_of(input.values, [cutoff](float value) {
+        return value != 0.0F && std::abs(value) < cutoff;
+    });
+}
+
+Tensor rms_norm_wide(Tensor input, const Tensor &gain) {
+    double sum_squares = 0.0;
+    for (const auto value : input.values) {
+        sum_squares += static_cast<double>(value) * value;
+    }
+    const auto divisor = std::sqrt(sum_squares / input.values.size() + rms_epsilon);
+    for (std::size_t i = 0; i < input.values.size(); ++i) {
+        const auto value = static_cast<double>(input.values[i]) / divisor * gain.values[i];
+        require(std::abs(value) < f32_overflow_midpoint, "non-finite result");
+        input.values[i] = static_cast<float>(value);
+    }
+    return input;
+}
+
 Tensor compute(Op op, std::vector<Tensor> inputs) {
-    require(inputs.size() == (op == Op::softmax || op == Op::identity ? 1 : 2),
-            "wrong number of operands");
     auto &first = inputs[0];
     if (op == Op::identity) {
         return std::move(first);
@@ -141,11 +174,31 @@ Tensor compute(Op op, std::vector<Tensor> inputs) {
         return std::move(first);
     }
 
-    Shape output;
-    require(first.shape.size() == 1, "expected a vector as first operand");
-    if (op == Op::softmax) {
-        output = first.shape;
-    } else {
+    Shape output = first.shape;
+    switch (op) {
+    case Op::add:
+    case Op::mul:
+        require(first.shape == second->shape, "elementwise operands must have identical shapes");
+        break;
+    case Op::concat:
+        require(first.shape.size() == 1 && second->shape.size() == 1, "concat expects two vectors");
+        output[0] += second->shape[0];
+        break;
+    case Op::rms_norm:
+        require(first.shape.size() == 1 && second->shape == first.shape,
+                "rms_norm expects two vectors of the same length");
+        if (rms_norm_needs_wide_intermediates(first)) {
+            return rms_norm_wide(std::move(first), *second);
+        }
+        break;
+    case Op::silu:
+    case Op::softmax:
+        require(first.shape.size() == 1, "expected a vector as first operand");
+        break;
+    case Op::linear:
+    case Op::scaled_dot:
+    case Op::weighted_sum:
+        require(first.shape.size() == 1, "expected a vector as first operand");
         require(second->shape.size() == 2 && second->shape[0] != 0,
                 "expected a non-empty matrix as second operand");
         if (op == Op::weighted_sum) {
@@ -155,31 +208,66 @@ Tensor compute(Op op, std::vector<Tensor> inputs) {
             require(second->shape[1] == first.shape[0], "matrix width differs from vector width");
             output = {second->shape[0]};
         }
+        break;
+    case Op::identity:
+    case Op::append:
+        throw std::logic_error("operation should have returned before GGML");
     }
 
-    const std::size_t result_elements = output[0];
+    const std::size_t result_elements = static_cast<std::size_t>(output[0])
+        * (output.size() == 2 ? output[1] : 1);
+    if (result_elements == 0) {
+        return {std::move(output), {}};
+    }
+    const auto response_overhead = (2 + output.size()) * sizeof(std::uint32_t);
+    require(result_elements <= (max_frame - response_overhead) / sizeof(float), "result too large");
     const auto second_size = second == nullptr ? 0 : second->values.size();
     const auto scratch_size = op == Op::weighted_sum ? second_size : 0;
+    const auto intermediate_size = op == Op::scaled_dot || op == Op::rms_norm ? result_elements : 0;
     const std::size_t arena_size = ggml_graph_overhead() + 16 * (ggml_tensor_overhead() + 64)
-        + sizeof(float) * (first.values.size() + second_size + scratch_size + 2 * result_elements);
+        + sizeof(float) * (first.values.size() + second_size + scratch_size
+                           + result_elements + intermediate_size);
     using Context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
     Context context(ggml_init({arena_size, nullptr, false}), &ggml_free);
     require(context != nullptr, "could not allocate GGML context");
 
-    auto *vector = to_ggml(context.get(), first);
+    auto *lhs = to_ggml(context.get(), first);
+    auto *rhs = second == nullptr ? nullptr : to_ggml(context.get(), *second);
     ggml_tensor *result = nullptr;
-    if (op == Op::softmax) {
-        result = ggml_soft_max(context.get(), vector);
-    } else {
-        auto *matrix = to_ggml(context.get(), *second);
+    switch (op) {
+    case Op::add:
+        result = ggml_add(context.get(), lhs, rhs);
+        break;
+    case Op::mul:
+        result = ggml_mul(context.get(), lhs, rhs);
+        break;
+    case Op::concat:
+        result = ggml_concat(context.get(), lhs, rhs, 0);
+        break;
+    case Op::rms_norm:
+        result = ggml_mul(context.get(), ggml_rms_norm(context.get(), lhs, rms_epsilon), rhs);
+        break;
+    case Op::silu:
+        result = ggml_silu(context.get(), lhs);
+        break;
+    case Op::softmax:
+        result = ggml_soft_max(context.get(), lhs);
+        break;
+    case Op::linear:
+    case Op::scaled_dot:
+    case Op::weighted_sum:
         if (op == Op::weighted_sum) {
-            matrix = ggml_cont(context.get(), ggml_transpose(context.get(), matrix));
+            rhs = ggml_cont(context.get(), ggml_transpose(context.get(), rhs));
         }
-        result = ggml_mul_mat(context.get(), matrix, vector);
+        result = ggml_mul_mat(context.get(), rhs, lhs);
         if (op == Op::scaled_dot) {
             const auto scale = 1.0F / std::sqrt(static_cast<float>(first.shape[0]));
             result = ggml_scale(context.get(), result, scale);
         }
+        break;
+    case Op::identity:
+    case Op::append:
+        throw std::logic_error("operation should have returned before GGML");
     }
 
     auto *graph = ggml_new_graph(context.get());
@@ -188,10 +276,24 @@ Tensor compute(Op op, std::vector<Tensor> inputs) {
     std::vector<std::uint8_t> work(plan.work_size);
     plan.work_data = work.data();
     require(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS, "GGML computation failed");
-    const auto *start = static_cast<const float *>(result->data);
-    require(std::all_of(start, start + result_elements, [](float value) {
-        return std::isfinite(value);
-    }), "non-finite result");
+    auto *start = static_cast<float *>(result->data);
+    if (op == Op::silu) {
+        for (std::size_t i = 0; i < result_elements; ++i) {
+            const double value = first.values[i];
+            // Avoid overflow in exp(-x) and retain the representable negative tail.
+            if (value < -80.0) {
+                const auto exp_x = std::exp(value);
+                start[i] = static_cast<float>(value * exp_x / (1.0 + exp_x));
+            }
+        }
+    }
+    if (!std::all_of(start, start + result_elements, [](float value) { return std::isfinite(value); })) {
+        // A rounded normalization factor can overflow when the true result is finite.
+        if (op == Op::rms_norm) {
+            return rms_norm_wide(std::move(first), *second);
+        }
+        throw std::runtime_error("non-finite result");
+    }
     return {std::move(output), std::vector<float>(start, start + result_elements)};
 }
 
@@ -200,15 +302,17 @@ Bytes handle(const Bytes &payload) {
         Reader reader(payload);
         const auto opcode = reader.integer();
         require(opcode >= static_cast<std::uint32_t>(Op::linear)
-             && opcode <= static_cast<std::uint32_t>(Op::identity), "unknown operation");
+             && opcode <= static_cast<std::uint32_t>(Op::silu), "unknown operation");
+        const auto op = static_cast<Op>(opcode);
         const auto arity = reader.integer();
-        require(arity == 1 || arity == 2, "wrong number of operands");
+        const auto expected_arity = op == Op::softmax || op == Op::identity || op == Op::silu ? 1U : 2U;
+        require(arity == expected_arity, "wrong number of operands");
         std::vector<Tensor> inputs;
         for (std::uint32_t index = 0; index < arity; ++index) {
             inputs.push_back(reader.tensor());
         }
         require(reader.empty(), "trailing bytes in request");
-        return response(compute(static_cast<Op>(opcode), std::move(inputs)));
+        return response(compute(op, std::move(inputs)));
     } catch (const std::exception &error) {
         Bytes result;
         write_integer(result, 1);

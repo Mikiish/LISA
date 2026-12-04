@@ -1,4 +1,58 @@
-# LISA v0.1
+# LISA v0.2
+
+LISA exécute un bloc Transformer causal écrit en composants événementiels. Deux workers GGML CPU calculent les tenseurs. Sous WSL, le pilote local `gpt-oss:20b` sur la RX 7900 XTX peut choisir une priorité valable pour plusieurs activations.
+
+## Du composant au bloc
+
+Le [programme du bloc](examples/block.lisa) assemble deux instances de `Head`, chacune avec ses deux caches, dans `MultiHead2`, puis combine ce résultat avec un `GatedMLP` dans un bloc à deux résidus pré-normalisés. Les sorties des composants se raccordent directement aux ports du parent. L’inspection conserve l’instance qui a produit chaque règle. Pour les cinq tokens de la [fixture](examples/block-five.json), les workers exécutent 135 opérations. Les deux têtes utilisent l’ordre de concaténation h0, h1.
+
+```bash
+bash scripts/build-worker.sh
+python3 -m lisa inspect examples/block.lisa
+python3 -m lisa run --program examples/block.lisa --fixture examples/block-five.json \
+  --policy locality --trace build/block.trace.json --results build/block.outputs.json
+python3 -m lisa verify build/block.outputs.json --program examples/block.lisa --fixture examples/block-five.json
+python3 -m lisa replay build/block.trace.json --program examples/block.lisa --stats
+python3 -B -m unittest discover -s tests
+```
+
+Le résultat d’un programme composé contient `outputs`, l’empreinte SHA-256 du source aux fins de ligne normalisées et celle des données FP32 effectives de la fixture. La vérification contrôle les deux empreintes et compare chaque composante à l’oracle batch indépendant. Le [composant Head isolé](examples/head.lisa) permet la même comparaison avec l’ancienne tête.
+
+## Expérience d’ordonnancement du bloc
+
+```bash
+python3 examples/codex_pilot.py --program examples/block.lisa --fixture examples/block-five.json \
+  --horizon 4 --trace build/block-pilot.trace.json --results build/block-pilot.outputs.json
+python3 scripts/benchmark_block.py build/block-campaign
+python3 scripts/benchmark_block.py build/block-campaign --audit-only
+```
+
+La campagne mesure les politiques fixes `locality` et `oldest`, puis les six permutations des horizons 4, 8 et 16, avec un pilote préchauffé. Un répertoire neuf crée une campagne. Une nouvelle invocation dans le même répertoire revérifie les essais terminés et reprend les essais manquants. Les résumés envoyés au pilote indiquent, par instance, le nombre de tâches prêtes, la première position et le minimum d’octets distants pour chaque worker libre. Le pilote choisit `locality`, `oldest` ou donne priorité à une des deux têtes ou au MLP. Le coordinateur conserve les observations détaillées pour valider chaque décision.
+
+Le CSV restitue les placements, le trafic des pipes hors en-têtes, les octets provenant de l’autre worker par instance et les refus. La colonne `renewals_changing_next_pair` dénombre les renouvellements pour lesquels l’ancienne priorité aurait choisi une autre paire sur la même observation. Elle mesure l’effet immédiat du changement de consigne.
+
+### Résultats sur les cinq tokens
+
+| Politique | Appels par essai | Temps médian | Octets provenant de l’autre worker par essai (moyenne) |
+|---|---:|---:|---:|
+| Localité fixe, un essai | 0 | 0,15 s | 396 |
+| Plus petit indice fixe, un essai | 0 | 0,14 s | 956 |
+| H4, six essais | 34 | 46,20 s | 1 103 |
+| H8, six essais | 17 | 18,94 s | 1 067 |
+| H16, six essais | 9 | 11,78 s | 988 |
+
+Les vingt inférences ont produit les mêmes sorties FP32 et le même volume physique de données tensorielles dans les pipes (14 200 octets envoyés, 3 240 reçus). L’écart absolu maximal face à l’oracle vaut 1,37 × 10⁻⁷. Au pic de onze activations prêtes, la sonde séparée a utilisé 240 tokens de prompt et 250 pour la réponse, sur un contexte de 4 096.
+
+Sur H4, 45 renouvellements ont eu lieu alors qu’une opération du MLP était prête. Neuf ont changé le choix immédiatement suivant, économisant au total 96 octets sur ces décisions par rapport à la priorité précédente appliquée au même état. Pour H16, aucun des neuf renouvellements correspondants n’a modifié le choix immédiat. Les effets ultérieurs dépendent aussi de l’ordre des retours des workers.
+
+L’[archive de réception](examples/traces/block-v02.zip) contient les décisions, résultats, traces et mesures. L’audit hors ligne vérifie les empreintes, chaque activation et les sorties numériques.
+
+```bash
+python3 -m zipfile -e examples/traces/block-v02.zip build/block-recorded
+python3 scripts/benchmark_block.py build/block-recorded --audit-only
+```
+
+## Exemple initial à une tête
 
 LISA exécute une tête d’attention causale sur un flux de tokens. Le programme déclare les dépendances entre événements. Le noyau Python détermine quelles règles sont prêtes et deux processus C++ exécutent les opérations tensorielles. Un pilote peut donc lancer les scores dès que Q et le préfixe de clés sont prêts, même pendant le calcul de V.
 
@@ -29,18 +83,31 @@ Le jeu d’essai contient cinq tokens de dimension huit, des projections Q/K de 
 
 La suite de tests suspend momentanément un worker Linux pour imposer les deux ordres de fin. Elle vérifie les sorties des deux exécutions, la conservation du préfixe lorsqu’un token futur change, la perte d’un processus et le traitement simultané de plusieurs inférences.
 
-## Faire piloter une inférence par Codex
+## Piloter les workers CPU avec un modèle
 
-Depuis un terminal Linux où le CLI Codex est authentifié, exécuter la commande suivante. Si le binaire Linux est installé hors du PATH, passer son chemin absolu à `--codex`.
+Le pilote utilise par défaut `gpt-oss:20b` via Ollama en effort `low`. Démarrer Ollama avec ce modèle installé. Sous WSL, le pilote cherche le service sur le port local 11434. Si la connexion Linux échoue, il utilise `curl.exe` pour joindre la boucle locale Windows. Les workers GGML continuent à calculer sur CPU.
 
 ```bash
-python3 examples/codex_pilot.py --codex codex --model gpt-6.2-sol \
+python3 examples/codex_pilot.py --horizon 4 \
   --trace build/live-five.json --results build/live-five.outputs.json
 python3 -m lisa replay build/live-five.json
 python3 -m lisa verify-demo build/live-five.outputs.json
 ```
 
-Chaque décision utilise une invocation native `codex exec` en effort `low`. Prévoir 40 décisions acceptées pour cinq tokens, soit huit opérations par position. Les deux règles de récurrence transmettent directement la référence immuable au cache suivant. Chaque invocation reçoit la liste des activations prêtes, les identifiants de tenseurs, leurs formes et leur producteur, les workers libres et l’état des flux. Les tokens, les poids et les résultats numériques transitent sur les pipes binaires des workers. Le coordinateur écrit les sorties dans le fichier donné à `--results`.
+Pour utiliser Luna, ajouter `--model gpt-6-luna` avec un CLI Codex authentifié. L’option `--codex` accepte le chemin du binaire. Les deux modèles reçoivent uniquement les métadonnées des activations et des workers. Les tokens, les poids et les valeurs des tenseurs transitent par les pipes des workers. Le coordinateur écrit les sorties numériques dans `--results`.
+
+Les essais CPU prennent `--horizon 4` comme référence. Le modèle donne une priorité pour les quatre prochains lancements acceptés. À chaque observation, le pilote classe les couples actuellement admissibles et le noyau valide le couple retenu. Un refus annule la priorité en cours. Avec `--horizon 1` (valeur par défaut de la CLI), le modèle choisit individuellement les 40 couples activation–worker des cinq tokens. Les consultations sont journalisées sur stderr et le bilan sur stdout.
+
+| Priorité | Ordre de sélection |
+|---|---|
+| `locality` | Moins d’octets FP32 à transférer depuis l’autre worker, puis plus petit indice de token. |
+| `oldest` | Plus petit indice de token, puis moins d’octets à transférer. |
+| `keys` | Préférence à Q, K, préfixe K, scores et poids. À préférence égale, appliquer l’ordre de `oldest`. |
+| `values` | Préférence à V, préfixe V et sortie. À préférence égale, appliquer l’ordre de `oldest`. |
+
+Les ex æquo suivent l’ordre des activations dans l’observation, puis le nom du worker. Les alias de cache se propagent sans consommer d’activation de l’horizon.
+
+L’essai de réception avec `--model gpt-6.2-sol` a réparti 40 opérations entre les deux workers (20 chacun), avec 12 opérandes transmis d’un processus à l’autre. On peut inspecter le [journal des décisions et des retours](examples/traces/codex-five.json), le rejouer ou vérifier les [sorties FP32](examples/traces/codex-five.outputs.json) sans appeler Codex.
 
 Une décision peut par exemple prendre la forme `{"observation":3,"activation":"demo:0:k","worker":"w0"}`. Le noyau accepte le choix si la révision est courante, la règle prête et le worker libre. En cas de refus, il émet `rejected` puis propose de nouveau l’observation. Le journal enregistre les décisions acceptées et l’ordre dans lequel les entrées, fins de flux et retours des workers ont été appliqués. La commande `replay` vérifie ce déroulement avec l’empreinte du programme. La comparaison numérique se fait séparément avec `verify-demo`.
 

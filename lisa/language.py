@@ -1,4 +1,4 @@
-"""Parser and static shape/causality checks for the LISA v0.1 language."""
+"""Flat event IR and its static shape and causality checks."""
 
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
@@ -20,9 +20,14 @@ EXPRESSION = re.compile(rf"({NAME})(?:\s*\(\s*({NAME}(?:\s*,\s*{NAME})*)\s*\))?"
 class LanguageError(ValueError):
     """Source-located syntax or static semantic error."""
 
-    def __init__(self, source: str, line: int, message: str):
+    def __init__(self, source: str, line: int, message: str, instance_path=(), call_lines=()):
         self.source = source
         self.line = line
+        self.instance_path = instance_path
+        if instance_path:
+            stack = " -> ".join(f"{name} (line {site})"
+                                for name, site in zip(instance_path, call_lines))
+            message += f" [instance {'.'.join(instance_path)}: {stack}]"
         super().__init__(f"{source}:{line}: {message}")
 
 
@@ -34,6 +39,9 @@ class Rule:
     op: str
     advance: int
     line: int
+    instance_path: tuple[str, ...] = ()
+    component: str = ""
+    local_name: str = ""
 
     @property
     def name(self) -> str:
@@ -56,16 +64,25 @@ class Program:
                      for dim in self.shapes[port])
 
 
-def _dimensions(text: str) -> Shape:
+def _fixed_dimension(token: str, constants: dict[str, int]) -> int:
+    if re.fullmatch(r"[1-9][0-9]*", token):
+        return int(token)
+    if token in constants:
+        return constants[token]
+    product = re.fullmatch(rf"([1-9][0-9]*)\s*\*\s*({NAME})", token)
+    if product and product[2] in constants:
+        return int(product[1]) * constants[product[2]]
+    raise ValueError(f"invalid dimension {token!r}; expected a positive integer or a bound dimension")
+
+
+def _dimensions(text: str, constants: dict[str, int]) -> Shape:
     shape = []
     for token in text.split(","):
         dim = token.strip()
         if dim in {"t", "t+1"}:
             shape.append(dim)
-        elif re.fullmatch(r"[1-9][0-9]*", dim):
-            shape.append(int(dim))
         else:
-            raise ValueError(f"invalid dimension {dim!r}; expected a positive integer, t or t+1")
+            shape.append(_fixed_dimension(dim, constants))
     if len(shape) not in (1, 2):
         raise ValueError("the FP32 transport supports rank 1 or 2")
     if shape[-1] == "t":
@@ -73,7 +90,7 @@ def _dimensions(text: str) -> Shape:
     return tuple(shape)
 
 
-def _rule(text: str, line: int, parameters: dict, ports: dict) -> Rule:
+def _rule(text: str, line: int, parameters: set[str], ports: set[str]) -> Rule:
     parts = re.split(r"\s+emit\s+", text, maxsplit=1)
     if len(parts) != 2:
         raise ValueError("expected 'on ... emit ...'")
@@ -122,7 +139,8 @@ def _rule(text: str, line: int, parameters: dict, ports: dict) -> Rule:
             resolved.append(name)
         else:
             raise ValueError(f"unbound argument {name!r}")
-    return Rule(target, tuple(bindings.values()), tuple(resolved), op, int(position == "next(t)"), line)
+    return Rule(target, tuple(bindings.values()), tuple(resolved), op,
+                int(position == "next(t)"), line, local_name=target)
 
 
 def _successor(dim: Dimension) -> Dimension:
@@ -134,18 +152,27 @@ def _successor(dim: Dimension) -> Dimension:
 def _result_shape(op: str, args: tuple[Shape, ...]) -> Shape:
     ranks = {
         "linear": (1, 2), "append": (2, 1), "scaled_dot": (1, 2),
-        "softmax": (1,), "weighted_sum": (1, 2),
+        "softmax": (1,), "weighted_sum": (1, 2), "silu": (1,),
+        "rms_norm": (1, 1), "concat": (1, 1),
     }
     if op == "identity" and len(args) == 1:
         return args[0]
+    if op in {"add", "mul"}:
+        if len(args) == 2 and args[0] == args[1]:
+            return args[0]
+        raise ValueError(f"{op}: expected two arguments of the same shape, received {args}")
     if op not in ranks:
         raise ValueError(f"unknown operation {op!r}")
     if tuple(map(len, args)) != ranks[op]:
         raise ValueError(f"{op}: expected argument ranks {ranks[op]}, received {args}")
     first = args[0]
-    if op == "softmax":
+    if op in {"softmax", "silu"}:
         return first
     second = args[1]
+    if op == "rms_norm" and first == second:
+        return first
+    if op == "concat" and isinstance(first[0], int) and isinstance(second[0], int):
+        return (first[0] + second[0],)
     if op == "linear" and first[0] == second[1]:
         return (second[0],)
     if op == "append" and first[1] == second[0]:
@@ -157,59 +184,33 @@ def _result_shape(op: str, args: tuple[Shape, ...]) -> Shape:
     raise ValueError(f"{op}: incompatible input shapes {args}")
 
 
-def parse(text: str, source: str = "<string>") -> Program:
-    """Parse declarations/rules in source order and validate all producers."""
-    declarations = {}
-    shapes = {}
-    parameters = {}
-    states = {}
-    rule_lines = []
-    for line, raw in enumerate(text.splitlines(), 1):
-        statement = raw.partition("#")[0].strip()
-        if not statement:
-            continue
-        if re.match(r"on\s", statement):
-            rule_lines.append((line, statement[2:].lstrip()))
-            continue
-        match = DECLARATION.fullmatch(statement)
-        if not match:
-            raise LanguageError(source, line, "expected a typed declaration or 'on ... emit ...'")
-        kind, name, dims, seed = match.groups()
-        if name in declarations:
-            raise LanguageError(source, line, f"{name!r} already declared on line {declarations[name][1]}")
-        try:
-            shape = _dimensions(dims)
-        except ValueError as exc:
-            raise LanguageError(source, line, str(exc)) from exc
-        declarations[name] = (kind, line)
-        if kind == "state":
-            if not seed or len(shape) != 2 or shape[0] != "t" or not isinstance(shape[1], int):
-                raise LanguageError(source, line, "state requires f32[t,D] = empty for a fixed D")
-            states[name] = (0, shape[1])
-        elif seed:
-            raise LanguageError(source, line, "only a state can have an empty seed")
-        if kind == "param":
-            if not all(isinstance(d, int) for d in shape):
-                raise LanguageError(source, line, "parameter dimensions must be fixed")
-            parameters[name] = shape
-        else:
-            shapes[name] = shape
+@dataclass(frozen=True)
+class Declaration:
+    kind: str
+    shape: Shape
+    line: int
+    instance_path: tuple[str, ...]
 
-    inputs = [p for p, (kind, _) in declarations.items() if kind == "input"]
-    outputs = tuple(p for p, (kind, _) in declarations.items() if kind == "output")
+
+def _validate(declarations: dict[str, Declaration], rules: list[Rule], error) -> Program:
+    """Check all event edges after wiring. Component boundaries carry no runtime work."""
+    inputs = [p for p, decl in declarations.items() if decl.kind == "input"]
+    outputs = tuple(p for p, decl in declarations.items() if decl.kind == "output")
     if len(inputs) != 1 or not outputs:
-        line = declarations[inputs[1]][1] if len(inputs) > 1 else 1
-        raise LanguageError(source, line, "a program requires one input and at least one output")
+        line = declarations[inputs[1]].line if len(inputs) > 1 else 1
+        raise error(line, (), "a program requires one input and at least one output")
+    parameters = {p: d.shape for p, d in declarations.items() if d.kind == "param"}
+    shapes = {p: d.shape for p, d in declarations.items() if d.kind != "param"}
+    states = {p: (0, d.shape[1]) for p, d in declarations.items() if d.kind == "state"}
 
-    rules = {}
-    for line, statement in rule_lines:
+    producers = {}
+    for rule in rules:
         try:
-            rule = _rule(statement, line, parameters, shapes)
-            if rule.target == inputs[0] or rule.target in rules:
+            if rule.target == inputs[0] or rule.target in producers:
                 raise ValueError(f"multiple producers for {rule.target!r}")
             if bool(rule.advance) != (rule.target in states):
                 raise ValueError("use next(t) exactly when writing a seeded state")
-            args = tuple(shapes[arg] if arg in shapes else parameters[arg] for arg in rule.args)
+            args = tuple(declarations[arg].shape for arg in rule.args)
             actual = _result_shape(rule.op, args)
             expected = shapes[rule.target]
             if rule.advance:
@@ -217,16 +218,25 @@ def parse(text: str, source: str = "<string>") -> Program:
             if actual != expected:
                 raise ValueError(f"{rule.target!r}: declared shape {expected}, expression produces {actual}")
         except ValueError as exc:
-            raise LanguageError(source, line, str(exc)) from exc
-        rules[rule.target] = rule
+            raise error(rule.line, rule.instance_path, str(exc)) from exc
+        producers[rule.target] = rule
 
     for name in shapes:
-        if name != inputs[0] and name not in rules:
-            raise LanguageError(source, declarations[name][1], f"port {name!r} has no producer")
-    instant = {rule.target: rule.inputs for rule in rules.values() if not rule.advance}
+        if name != inputs[0] and name not in producers:
+            decl = declarations[name]
+            raise error(decl.line, decl.instance_path, f"port {name!r} has no producer")
+    instant = {rule.target: rule.inputs for rule in rules if not rule.advance}
     try:
         tuple(TopologicalSorter(instant).static_order())
     except CycleError as exc:
         cycle = exc.args[1]
-        raise LanguageError(source, rules[cycle[0]].line, "instantaneous cycle: " + " -> ".join(cycle)) from exc
-    return Program(inputs[0], outputs, parameters, states, tuple(rules.values()), shapes)
+        rule = producers[cycle[0]]
+        raise error(rule.line, rule.instance_path, "instantaneous cycle: " + " -> ".join(cycle)) from exc
+    return Program(inputs[0], outputs, parameters, states, tuple(rules), shapes)
+
+
+def parse(text: str, source: str = "<string>") -> Program:
+    """Resolve declarations and expand instances, then validate the resulting flat IR."""
+    from .components import expand
+
+    return expand(text, source)

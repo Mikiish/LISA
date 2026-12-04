@@ -1,6 +1,7 @@
 """Input data for the example and for file-backed inference runs."""
 
 import json
+import hashlib
 import math
 import random
 from dataclasses import dataclass
@@ -13,6 +14,13 @@ from .workers import Tensor
 class Fixture:
     parameters: dict[str, Tensor]
     streams: dict[str, list[Tensor]]
+
+    def digest(self):
+        """Hash effective FP32 inputs independent of JSON layout and parameter key order."""
+        data = {"parameters": {k: t.values for k, t in self.parameters.items()},
+                "runs": {k: [t.values for t in tokens] for k, tokens in self.streams.items()}}
+        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode()).hexdigest()
 
 
 def demo(program, length=5):

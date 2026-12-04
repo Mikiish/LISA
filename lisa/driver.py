@@ -4,6 +4,8 @@ import hashlib
 import json
 
 from .kernel import KernelError, Ref, Runtime
+from .metrics import Traffic
+from .priority import dispatch_for
 from .workers import Tensor, WorkerError
 
 
@@ -48,6 +50,8 @@ class StdioPilot:
 
 
 def local_decision(observation, policy):
+    if policy in ("oldest", "locality"):
+        return dispatch_for(policy, observation)
     ready, idle = observation["ready"], observation["idle"]
     if policy == "deterministic":
         chosen, worker = ready[0], idle[0]
@@ -81,13 +85,17 @@ class Execution:
         self.sent = {run: 0 for run in fixture.streams}
         self.closed = set()
         self.inflight = {}
-        self.transfers = 0
+        self.traffic = Traffic()
 
         params = {name: self.store(tensor, "host") for name, tensor in fixture.parameters.items()}
         for run in fixture.streams:
             seeds = {name: self.store(Tensor(shape, ()), "host")
                      for name, shape in program.states.items()}
             self.runtime.start(run, params, seeds)
+
+    @property
+    def transfers(self):
+        return self.traffic.cross_worker_operands
 
     def store(self, tensor, location):
         identifier = f"h{len(self.tensors)}"
@@ -141,8 +149,7 @@ class Execution:
                         self.runtime.failed(job.worker, str(exc))
                     except (OSError, WorkerError) as exc:
                         self.worker_failure(exc)
-                    self.transfers += sum(ref.location in WORKERS and ref.location != job.worker
-                                          for ref in job.args)
+                    self.traffic.dispatch(job)
                     continue
             if self.inflight:
                 try:
@@ -153,6 +160,7 @@ class Execution:
                 ref = self.store(tensor, job.worker)
                 try:
                     self.runtime.complete(job.worker, ref, activation=job.activation)
+                    self.traffic.complete(ref)
                 except KernelError as exc:
                     self.runtime.failed(job.worker, str(exc))
             else:
@@ -170,7 +178,7 @@ class Execution:
                 for run, length in self.sent.items()}
 
 
-def replay(program, source_bytes, trace):
+def replay(program, source_bytes, trace, traffic=None, inspect_dispatch=None):
     """Reapply committed events in their recorded order, without computing tensors."""
     if trace["version"] != 1 or trace["program_sha256"] != hashlib.sha256(source_bytes).hexdigest():
         raise ValueError("unsupported trace version or program fingerprint")
@@ -185,10 +193,16 @@ def replay(program, source_bytes, trace):
         elif kind == "end":
             runtime.end(event["run"], event["n"])
         elif kind == "dispatch":
-            runtime.dispatch(event["observation"], event["activation"], event["worker"])
+            if inspect_dispatch is not None:
+                inspect_dispatch(runtime.observe(), event)
+            job = runtime.dispatch(event["observation"], event["activation"], event["worker"])
+            if traffic is not None:
+                traffic.dispatch(job)
         elif kind == "complete":
-            runtime.complete(event["worker"], Ref.from_meta(event["result"]),
-                             activation=event["activation"])
+            ref = Ref.from_meta(event["result"])
+            runtime.complete(event["worker"], ref, activation=event["activation"])
+            if traffic is not None:
+                traffic.complete(ref)
         elif kind == "failure":
             runtime.failed(event["worker"], event["reason"])
         else:

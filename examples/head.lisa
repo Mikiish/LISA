@@ -1,0 +1,34 @@
+component Head<D,K,V>
+    input x: f32[D]
+    param Wq: f32[K,D]
+    param Wk: f32[K,D]
+    param Wv: f32[V,D]
+    state keys: f32[t,K] = empty
+    state values: f32[t,V] = empty
+    port q: f32[K]
+    port k: f32[K]
+    port v: f32[V]
+    port prefix_k: f32[t+1,K]
+    port prefix_v: f32[t+1,V]
+    port scores: f32[t+1]
+    port weights: f32[t+1]
+    output output: f32[V]
+
+    on x(t, row)                     emit q(t, linear(row, Wq))
+    on x(t, row)                     emit k(t, linear(row, Wk))
+    on x(t, row)                     emit v(t, linear(row, Wv))
+    on k(t, row), keys(t, cache)     emit prefix_k(t, append(cache, row))
+    on prefix_k(t, ks)               emit keys(next(t), ks)
+    on v(t, row), values(t, cache)   emit prefix_v(t, append(cache, row))
+    on prefix_v(t, vs)               emit values(next(t), vs)
+    on q(t, query), prefix_k(t, ks)  emit scores(t, scaled_dot(query, ks))
+    on scores(t, s)                  emit weights(t, softmax(s))
+    on weights(t, p), prefix_v(t, vs) emit output(t, weighted_sum(p, vs))
+end
+
+input token: f32[8]
+param Wq: f32[3,8]
+param Wk: f32[3,8]
+param Wv: f32[2,8]
+output output: f32[2]
+instance head = Head<8,3,2>(x=token,Wq=Wq,Wk=Wk,Wv=Wv) -> output

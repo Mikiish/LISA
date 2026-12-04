@@ -21,6 +21,11 @@ _OPCODES = {
     "softmax": 4,
     "weighted_sum": 5,
     "identity": 6,
+    "rms_norm": 7,
+    "concat": 8,
+    "add": 9,
+    "mul": 10,
+    "silu": 11,
 }
 
 
@@ -86,7 +91,7 @@ def _check_shape(shape: tuple[int, ...]) -> None:
 def _request(op: str, inputs: Sequence[Tensor]) -> bytes:
     if op not in _OPCODES:
         raise ValueError(f"unknown worker operation {op!r}")
-    expected_count = 1 if op in ("softmax", "identity") else 2
+    expected_count = 1 if op in ("softmax", "identity", "silu") else 2
     if len(inputs) != expected_count:
         raise ValueError(f"{op} expects {expected_count} operands")
     size = 8 + sum(4 * (1 + len(tensor.shape) + len(tensor.values)) for tensor in inputs)
