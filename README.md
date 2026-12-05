@@ -20,9 +20,13 @@ Le résultat d’un programme composé contient `outputs`, l’empreinte SHA-256
 
 ## Expérience d’ordonnancement du bloc
 
+Le [banc à deux workers de vitesses différentes](docs/heterogeneous-workers.md) compare la localité, la fin estimée et `gpt-oss:20b` en H4/H16 sur un lien stable, dégradé ou coupé. Il conserve les sorties GGML réelles et mesure le coût des consultations sur la XTX. Le rapport donne les résultats sur cinq tokens et le bilan de ressources pour le batch.
+
+**H16 fixe est la référence pour le bloc Transformer.** Le [banc à quatre flux concurrents](docs/batch-link.md) mesure les tokens par seconde et les consultations du pilote lorsque le lien modifie le placement préféré.
+
 ```bash
 python3 examples/codex_pilot.py --program examples/block.lisa --fixture examples/block-five.json \
-  --horizon 4 --trace build/block-pilot.trace.json --results build/block-pilot.outputs.json
+  --horizon 16 --trace build/block-pilot.trace.json --results build/block-pilot.outputs.json
 python3 scripts/benchmark_block.py build/block-campaign
 python3 scripts/benchmark_block.py build/block-campaign --audit-only
 ```
@@ -96,7 +100,7 @@ python3 -m lisa verify-demo build/live-five.outputs.json
 
 Pour utiliser Luna, ajouter `--model gpt-6-luna` avec un CLI Codex authentifié. L’option `--codex` accepte le chemin du binaire. Les deux modèles reçoivent uniquement les métadonnées des activations et des workers. Les tokens, les poids et les valeurs des tenseurs transitent par les pipes des workers. Le coordinateur écrit les sorties numériques dans `--results`.
 
-Les essais CPU prennent `--horizon 4` comme référence. Le modèle donne une priorité pour les quatre prochains lancements acceptés. À chaque observation, le pilote classe les couples actuellement admissibles et le noyau valide le couple retenu. Un refus annule la priorité en cours. Avec `--horizon 1` (valeur par défaut de la CLI), le modèle choisit individuellement les 40 couples activation–worker des cinq tokens. Les consultations sont journalisées sur stderr et le bilan sur stdout.
+Les premiers essais CPU sur la tête d’attention utilisaient `--horizon 4`. Le modèle donne alors une priorité pour les quatre prochains lancements acceptés. À chaque observation, le pilote classe les couples actuellement admissibles et le noyau valide le couple retenu. Un refus annule la priorité en cours. Avec `--horizon 1` (valeur par défaut de la CLI), le modèle choisit individuellement les 40 couples activation–worker des cinq tokens. Les consultations sont journalisées sur stderr et le bilan sur stdout.
 
 | Priorité | Ordre de sélection |
 |---|---|

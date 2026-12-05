@@ -4,5 +4,5 @@ model = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Précise le modèle de panne et les hypothèses de livraison. Décris les transitions, la sûreté et les conditions de progression. Éprouve-les par une trace de perte, doublon ou reprise pertinente.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

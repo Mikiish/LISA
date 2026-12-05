@@ -4,5 +4,5 @@ model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 developer_instructions = """
 Suis le contrat du point d’entrée et les conventions des appelants existants. Vérifie le comportement nominal et les erreurs visibles au travers de l’API.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

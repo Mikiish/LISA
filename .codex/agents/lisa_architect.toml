@@ -4,5 +4,5 @@ model = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Définis les frontières, contrats et invariants concernés. Compare les choix qui changent le comportement observable, puis propose une décision et un moyen de la vérifier.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

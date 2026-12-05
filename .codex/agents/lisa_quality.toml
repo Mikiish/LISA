@@ -4,5 +4,5 @@ model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 developer_instructions = """
 Ancre les tests dans des résultats observables, avec une référence indépendante de l’implémentation lorsque possible. Vérifie les exemples documentés. Indique les commandes exécutées et les comportements restant à vérifier.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

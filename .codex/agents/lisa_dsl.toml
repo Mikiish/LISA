@@ -4,5 +4,5 @@ model = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Précise les règles de déclenchement, l’ordre des événements et les cas ambigus. Illustre les règles par une petite trace dont le résultat est vérifiable.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

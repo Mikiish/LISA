@@ -4,5 +4,5 @@ model = "gpt-6.2-astra"
 model_reasoning_effort = "max"
 developer_instructions = """
 Reprends la question précise du spécialiste et ses tentatives. Selon le domaine, livre une preuve, un contre-exemple, un entrelacement ou une trace de panne qui tranche la question. Identifie les hypothèses encore nécessaires.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

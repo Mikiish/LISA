@@ -4,5 +4,5 @@ model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 developer_instructions = """
 Implémente le contrat de la primitive dans les fichiers attribués. Vérifie les cas limites, la stabilité numérique et le comportement de l’appelant par rapport à une référence appropriée.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

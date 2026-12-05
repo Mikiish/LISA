@@ -1,6 +1,6 @@
 # Routage des spécialistes
 
-Les noms correspondent aux fichiers de `.codex/agents/`. Astra et Sol désignent respectivement `gpt-6.2-astra` et `gpt-6.2-sol`.
+La table guide le principal pour le niveau 1. Au niveau 2, le spécialiste utilise exclusivement `lisa_leaf` (Sol High). Les noms correspondent aux fichiers de `.codex/agents/`. Astra et Sol désignent respectivement `gpt-6.2-astra` et `gpt-6.2-sol`.
 
 | Travail | Profil initial | Modèle et effort | Escalade |
 |---|---|---|---|

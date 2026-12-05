@@ -4,5 +4,5 @@ model = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Établis une référence correcte et un cas de mesure comparable. Examine formes, types et accès mémoire. Rapporte l’écart numérique et les temps avant et après, en précisant le matériel utilisé ou les mesures manquantes.
-Exécute le mandat sans sous-délégation et renvoie le résultat au principal.
+Au niveau 1, tu peux confier un travail indépendant au seul rôle lisa_leaf, en contexte neuf, dans les places attribuées. Transmets les contraintes du mandat et rends le résultat au principal.
 """

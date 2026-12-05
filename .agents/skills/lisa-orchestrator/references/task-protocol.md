@@ -1,6 +1,6 @@
 # Mandat d’un sous-agent
 
-Le principal renseigne ces champs dans le message de délégation. Une ligne suffit pour un champ simple.
+Le parent renseigne ces champs dans le message de délégation et indique le niveau et les places disponibles pour des feuilles. Une ligne suffit pour un champ simple.
 
 | Champ | Information à transmettre |
 |---|---|
