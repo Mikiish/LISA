@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .driver import Execution, StdioPilot, replay
-from .fixture import demo, load_fixture
+from .fixture import demo, four_streams, load_fixture
 from .language import parse
 from .metrics import Traffic
 from .workers import WorkerError, WorkerPool
@@ -16,6 +16,8 @@ from .workers import WorkerError, WorkerPool
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "attention.lisa"
+FOUR_HEAD = ROOT / "examples" / "block-four.lisa"
+FOUR_FIXTURE = ROOT / "examples" / "block-four-five.json"
 
 
 def nonnegative(value):
@@ -34,7 +36,21 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def resident_stats(resident):
+    """Sum only completed pipe exchanges, including initialization and release."""
+    jobs = resident["activations"]
+    legs = [leg for job in jobs for leg in job["legs"]] + resident["control_legs"]
+    wire = {
+        direction: {field: sum(leg[side][field] for leg in legs)
+                    for field in ("header_bytes", "tensor_bytes", "kv_bytes", "total_bytes")}
+        for direction, side in (("host_to_worker", "request"), ("worker_to_host", "response"))
+    }
+    return {"activations": len(jobs), "pipe_exchanges": len(legs), "wire": wire}
+
+
 def arguments():
+    from .resident import POLICIES
+
     parser = argparse.ArgumentParser(prog="python3 -m lisa")
     sub = parser.add_subparsers(dest="command", required=True)
     validate = sub.add_parser("validate", help="check the DSL and its shape and causality rules")
@@ -52,6 +68,16 @@ def arguments():
                      default="deterministic")
     run.add_argument("--trace", type=Path, help="write the ordered logical journal")
     run.add_argument("--results", type=Path, help="write numerical outputs on the data plane")
+    resident = sub.add_parser("resident", help="run a block with per-head KV storage on two CPU workers")
+    resident.add_argument("--program", type=Path, default=FOUR_HEAD)
+    resident.add_argument("--fixture", type=Path, default=FOUR_FIXTURE)
+    resident.add_argument("--worker", type=Path, default=ROOT / "build" / "lisa-worker")
+    resident.add_argument("--window", type=int, default=2)
+    resident.add_argument("--policy", choices=POLICIES, default="split")
+    resident.add_argument("--mirrored", action="store_true", help="swap the two cache owners")
+    resident.add_argument("--four-streams", action="store_true", help="run four rotations of the fixture together")
+    resident.add_argument("--trace", type=Path, help="write logical events and observed pipe traffic")
+    resident.add_argument("--results", type=Path, help="write numerical outputs for independent verification")
     play = sub.add_parser("replay", help="verify the logical event order without loading tensors")
     play.add_argument("trace", type=Path)
     play.add_argument("--program", type=Path, default=EXAMPLE)
@@ -66,6 +92,7 @@ def arguments():
     check_inputs.add_argument("--fixture", type=Path, help="same input file as the run")
     check_inputs.add_argument("--length", type=nonnegative, default=5, help="length of generated demo data")
     check.add_argument("--oracle", choices=("block", "head"), default="block")
+    check.add_argument("--four-streams", action="store_true", help="verify the four rotated input streams")
     return parser.parse_args()
 
 
@@ -140,6 +167,8 @@ def main():
         print(json.dumps({"runs": runs, "traffic": traffic.report()} if traffic else runs))
         return
     fixture = load_fixture(args.fixture, program) if args.fixture else demo(program, args.length)
+    if getattr(args, "four_streams", False):
+        fixture = four_streams(fixture)
     fingerprints = {"program_sha256": hashlib.sha256(source.encode()).hexdigest(),
                     "fixture_sha256": fixture.digest()}
     if args.command == "verify":
@@ -150,7 +179,13 @@ def main():
     inputs = {path.resolve() for path in (args.program, args.fixture, args.worker) if path}
     if any(path and path.resolve() in inputs for path in (args.trace, args.results)):
         raise ValueError("an output path would overwrite a program, fixture or worker")
-    execution = Execution(program, fixture, args.window, source.encode())
+    resident = args.command == "resident"
+    if resident:
+        from .resident import ResidentExecution
+
+        execution = ResidentExecution(program, fixture, args.window, source.encode(), mirrored=args.mirrored)
+    else:
+        execution = Execution(program, fixture, args.window, source.encode())
     composed = any(rule.instance_path for rule in program.rules)
     if composed:
         execution.trace.update(fingerprints)
@@ -161,7 +196,7 @@ def main():
                 pool = stack.enter_context(WorkerPool(args.worker, 2))
             except (WorkerError, OSError) as exc:
                 execution.worker_failure(exc)
-            results = execution.run(pool, args.policy, pilot)
+            results = execution.run(pool, args.policy) if pilot is None else execution.run(pool, args.policy, pilot)
     finally:
         if args.trace:
             write_json(args.trace, execution.trace)
@@ -169,10 +204,15 @@ def main():
         results = {"version": 2, **fingerprints, "outputs": results}
     if args.results:
         write_json(args.results, results)
-    summary = {"type": "done", "policy": args.policy, "tokens": execution.sent,
-               "cross_worker_operands": execution.transfers}
+    summary = {"type": "done", "policy": args.policy, "tokens": execution.sent}
     if composed:
-        summary.update(fingerprints, traffic=execution.traffic.report())
+        summary.update(fingerprints)
+    if resident:
+        summary.update(mirrored=args.mirrored, **resident_stats(execution.resident))
+    else:
+        summary["cross_worker_operands"] = execution.transfers
+        if composed:
+            summary["traffic"] = execution.traffic.report()
     if pilot:
         pilot.send(summary)
     else:

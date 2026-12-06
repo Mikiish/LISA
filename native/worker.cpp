@@ -2,13 +2,16 @@
 #include <ggml-cpu.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -28,12 +31,22 @@ enum class Op : std::uint32_t {
     rms_norm, concat, add, mul, silu,
 };
 
+enum class KvOp : std::uint32_t {
+    init = 32, append, export_view, scaled_dot, weighted_sum, free,
+};
+
 constexpr double rms_epsilon = 1e-5;
 constexpr double f32_overflow_midpoint = 0x1.ffffffp127;
 
 struct Tensor {
     Shape shape;
     std::vector<float> values;
+};
+
+struct TensorView {
+    const Shape &shape;
+    std::span<const float> values;
+    bool resident = false;
 };
 
 void require(bool condition, const char *message) {
@@ -104,25 +117,36 @@ void write_frame(const Bytes &payload) {
     require(std::cout.good(), "could not write response");
 }
 
-Bytes response(const Tensor &tensor) {
+Bytes response(const Shape &shape, std::span<const float> values) {
     Bytes payload;
+    payload.reserve((2 + shape.size()) * sizeof(std::uint32_t) + values.size_bytes());
     write_integer(payload, 0);
-    write_integer(payload, tensor.shape.size());
-    for (const auto dimension : tensor.shape) {
+    write_integer(payload, shape.size());
+    for (const auto dimension : shape) {
         write_integer(payload, dimension);
     }
-    if (!tensor.values.empty()) {
-        const auto *start = reinterpret_cast<const char *>(tensor.values.data());
-        payload.insert(payload.end(), start, start + tensor.values.size() * sizeof(float));
+    if (!values.empty()) {
+        const auto *start = reinterpret_cast<const char *>(values.data());
+        payload.insert(payload.end(), start, start + values.size_bytes());
     }
     return payload;
 }
 
-ggml_tensor *to_ggml(ggml_context *context, const Tensor &input) {
+ggml_tensor *to_ggml(ggml_context *context, const TensorView &input) {
+    if (input.resident) {
+        ggml_set_no_alloc(context, true);
+    }
     ggml_tensor *tensor = input.shape.size() == 1
         ? ggml_new_tensor_1d(context, GGML_TYPE_F32, input.shape[0])
         : ggml_new_tensor_2d(context, GGML_TYPE_F32, input.shape[1], input.shape[0]);
-    std::memcpy(tensor->data, input.values.data(), input.values.size() * sizeof(float));
+    if (input.resident) {
+        // GGML's input data pointer is mutable, but the resident matrix is only
+        // ever a source for the synchronous attention graph.
+        tensor->data = const_cast<float *>(input.values.data());
+        ggml_set_no_alloc(context, false);
+    } else {
+        std::memcpy(tensor->data, input.values.data(), input.values.size_bytes());
+    }
     return tensor;
 }
 
@@ -143,7 +167,7 @@ bool rms_norm_needs_wide_intermediates(const Tensor &input) {
     });
 }
 
-Tensor rms_norm_wide(Tensor input, const Tensor &gain) {
+Tensor rms_norm_wide(Tensor input, const TensorView &gain) {
     double sum_squares = 0.0;
     for (const auto value : input.values) {
         sum_squares += static_cast<double>(value) * value;
@@ -157,12 +181,10 @@ Tensor rms_norm_wide(Tensor input, const Tensor &gain) {
     return input;
 }
 
-Tensor compute(Op op, std::vector<Tensor> inputs) {
-    auto &first = inputs[0];
+Tensor compute(Op op, Tensor first, const TensorView *second = nullptr) {
     if (op == Op::identity) {
-        return std::move(first);
+        return first;
     }
-    const Tensor *second = inputs.size() == 2 ? &inputs[1] : nullptr;
 
     if (op == Op::append) {
         require(first.shape.size() == 2 && second->shape == Shape{first.shape[1]},
@@ -171,7 +193,7 @@ Tensor compute(Op op, std::vector<Tensor> inputs) {
                 "append result too large");
         first.values.insert(first.values.end(), second->values.begin(), second->values.end());
         ++first.shape[0];
-        return std::move(first);
+        return first;
     }
 
     Shape output = first.shape;
@@ -222,16 +244,17 @@ Tensor compute(Op op, std::vector<Tensor> inputs) {
     const auto response_overhead = (2 + output.size()) * sizeof(std::uint32_t);
     require(result_elements <= (max_frame - response_overhead) / sizeof(float), "result too large");
     const auto second_size = second == nullptr ? 0 : second->values.size();
+    const auto copied_second_size = second != nullptr && second->resident ? 0 : second_size;
     const auto scratch_size = op == Op::weighted_sum ? second_size : 0;
     const auto intermediate_size = op == Op::scaled_dot || op == Op::rms_norm ? result_elements : 0;
     const std::size_t arena_size = ggml_graph_overhead() + 16 * (ggml_tensor_overhead() + 64)
-        + sizeof(float) * (first.values.size() + second_size + scratch_size
+        + sizeof(float) * (first.values.size() + copied_second_size + scratch_size
                            + result_elements + intermediate_size);
     using Context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
     Context context(ggml_init({arena_size, nullptr, false}), &ggml_free);
     require(context != nullptr, "could not allocate GGML context");
 
-    auto *lhs = to_ggml(context.get(), first);
+    auto *lhs = to_ggml(context.get(), {first.shape, first.values});
     auto *rhs = second == nullptr ? nullptr : to_ggml(context.get(), *second);
     ggml_tensor *result = nullptr;
     switch (op) {
@@ -297,22 +320,129 @@ Tensor compute(Op op, std::vector<Tensor> inputs) {
     return {std::move(output), std::vector<float>(start, start + result_elements)};
 }
 
-Bytes handle(const Bytes &payload) {
+enum class KvKind : std::uint32_t { key, value };
+
+using KvName = std::array<std::uint32_t, 3>;
+
+struct KvView {
+    std::uint32_t session;
+    KvName name;  // run, head, kind
+    std::uint32_t length;
+    std::uint32_t width;
+    std::uint32_t generation;
+};
+
+struct KvCache {
+    std::uint32_t width;
+    std::uint32_t generation;
+    std::vector<float> values;
+};
+
+Bytes kv_ack(const KvView &view, std::uint32_t length) {
+    Bytes payload;
+    write_integer(payload, 0);
+    write_integer(payload, length);
+    write_integer(payload, view.width);
+    write_integer(payload, view.generation);
+    return payload;
+}
+
+class KvState {
+public:
+    Bytes handle(KvOp op, Reader &reader) {
+        const KvView view{reader.integer(), {reader.integer(), reader.integer(), reader.integer()},
+                          reader.integer(), reader.integer(), reader.integer()};
+        const auto kind = view.name.back();
+        require(kind <= static_cast<std::uint32_t>(KvKind::value), "unknown KV kind");
+        require(view.width > 0 && view.width <= max_frame / sizeof(float), "invalid KV width");
+        require(!session_ || view.session == *session_, "KV session differs from worker session");
+        const bool takes_vector = op == KvOp::append || op == KvOp::scaled_dot || op == KvOp::weighted_sum;
+        Tensor vector;
+        if (takes_vector) {
+            vector = reader.tensor();
+        }
+        require(reader.empty(), "trailing bytes in request");
+
+        if (op == KvOp::init) {
+            require(view.length == 0, "initial KV length must be zero");
+            require(view.generation > latest_generation_, "stale KV creation generation");
+            auto result = kv_ack(view, 0);
+            const auto inserted = caches_.try_emplace(view.name, KvCache{view.width, view.generation, {}});
+            require(inserted.second, "KV cache already exists");
+            session_ = view.session;
+            latest_generation_ = view.generation;
+            return result;
+        }
+
+        const auto entry = caches_.find(view.name);
+        require(entry != caches_.end(), "unknown KV cache");
+        auto &cache = entry->second;
+        require(view.generation == cache.generation, "stale KV view generation");
+        require(view.width == cache.width, "KV width differs from cache width");
+        const auto rows = cache.values.size() / cache.width;
+        require(view.length <= rows, "KV view length exceeds stored rows");
+
+        if (op == KvOp::append) {
+            require(view.length == rows, "KV append requires the latest view");
+            require(vector.shape == Shape{cache.width}, "KV append expects a row of the cache width");
+            // Every view can be exported in a single frame, including its tensor header.
+            constexpr auto max_elements = (max_frame - 4 * sizeof(std::uint32_t)) / sizeof(float);
+            require(cache.values.size() + vector.values.size() <= max_elements, "KV cache too large");
+            auto result = kv_ack(view, view.length + 1);
+            cache.values.insert(cache.values.end(), vector.values.begin(), vector.values.end());
+            return result;
+        }
+
+        if (op == KvOp::free) {
+            require(view.length == rows, "KV free requires the latest view");
+            auto result = kv_ack(view, view.length);
+            caches_.erase(entry);
+            return result;
+        }
+
+        const Shape shape{view.length, cache.width};
+        const auto count = static_cast<std::size_t>(view.length) * cache.width;
+        const auto prefix = std::span<const float>(cache.values).first(count);
+        if (op == KvOp::export_view) {
+            return response(shape, prefix);
+        }
+        const bool is_dot = op == KvOp::scaled_dot;
+        const auto expected_kind = is_dot ? KvKind::key : KvKind::value;
+        require(kind == static_cast<std::uint32_t>(expected_kind), "KV kind differs from operation kind");
+        const TensorView matrix{shape, prefix, true};
+        const auto result = compute(is_dot ? Op::scaled_dot : Op::weighted_sum, std::move(vector), &matrix);
+        return response(result.shape, result.values);
+    }
+
+private:
+    std::optional<std::uint32_t> session_;
+    std::uint32_t latest_generation_ = 0;
+    std::map<KvName, KvCache> caches_;
+};
+
+Bytes handle(const Bytes &payload, KvState &kv) {
     try {
         Reader reader(payload);
         const auto opcode = reader.integer();
+        if (opcode >= static_cast<std::uint32_t>(KvOp::init)
+            && opcode <= static_cast<std::uint32_t>(KvOp::free)) {
+            return kv.handle(static_cast<KvOp>(opcode), reader);
+        }
         require(opcode >= static_cast<std::uint32_t>(Op::linear)
              && opcode <= static_cast<std::uint32_t>(Op::silu), "unknown operation");
         const auto op = static_cast<Op>(opcode);
         const auto arity = reader.integer();
         const auto expected_arity = op == Op::softmax || op == Op::identity || op == Op::silu ? 1U : 2U;
         require(arity == expected_arity, "wrong number of operands");
-        std::vector<Tensor> inputs;
-        for (std::uint32_t index = 0; index < arity; ++index) {
-            inputs.push_back(reader.tensor());
+        auto first = reader.tensor();
+        Tensor second;
+        if (arity == 2) {
+            second = reader.tensor();
         }
         require(reader.empty(), "trailing bytes in request");
-        return response(compute(op, std::move(inputs)));
+        const TensorView second_view{second.shape, second.values};
+        const auto result = compute(op, std::move(first), arity == 2 ? &second_view : nullptr);
+        return response(result.shape, result.values);
     } catch (const std::exception &error) {
         Bytes result;
         write_integer(result, 1);
@@ -328,6 +458,7 @@ int main() {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     try {
+        KvState kv;
         for (;;) {
             std::uint32_t length = 0;
             std::cin.read(reinterpret_cast<char *>(&length), sizeof(length));
@@ -338,7 +469,7 @@ int main() {
             Bytes payload(length);
             std::cin.read(payload.data(), payload.size());
             require(std::cin.good(), "truncated frame");
-            write_frame(handle(payload));
+            write_frame(handle(payload, kv));
         }
     } catch (const std::exception &error) {
         std::cerr << "lisa-worker: " << error.what() << '\n';

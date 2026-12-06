@@ -25,7 +25,7 @@ class Landscape:
     PHASE_STARTS = ((9, 22), (13, 28))
     REPEATED_OUTAGES = (PHASE_STARTS[1], (53, 68), (93, 108))
 
-    def __init__(self, scenario, costs, scale=1, fast_worker="w1", variant=0):
+    def __init__(self, scenario, costs, scale=1, fast_worker="w1", variant=0, *, unit_s=None):
         if scenario not in ("A", "B", "C", "D"):
             raise ValueError(f"unknown landscape {scenario!r}")
         variants = (0, 1, 2) if scenario == "D" else (0, 1)
@@ -42,7 +42,11 @@ class Landscape:
         self.speeds = {"w0": 1, "w1": 1}
         if scenario in ("B", "D"):
             self.speeds[fast_worker] = 4
-        self.unit_s = scale * statistics.median(costs.values())
+        if unit_s is not None and (not math.isfinite(unit_s) or unit_s <= 0):
+            raise ValueError("fixed calendar unit must be finite and positive")
+        self.unit_s = scale * statistics.median(costs.values()) if unit_s is None else unit_s
+        self._unit_definition = ("scale * median(native kernel costs in seconds)"
+                                 if unit_s is None else "fixed historical calendar unit in seconds")
         good = self.GOOD_BYTES_PER_UNIT / self.unit_s
         self._phases = [(0.0, "good", good)]
         if scenario in ("C", "D"):
@@ -130,6 +134,14 @@ class Landscape:
     def schedule(self, job, worker):
         """Reserve link service in dispatch order and return the physical event."""
         compute, payload, operands, work = self._demand(job, worker)
+        start, delivered = self.reserve_work(work)
+        return {"finish": delivered + compute, "compute_s": compute,
+                "transfer_s": delivered - self.now, "bytes": payload,
+                "operands": operands, "queue_wait_s": start - self.now,
+                "service_s": delivered - start}
+
+    def reserve_work(self, work):
+        """Reserve payload plus operand latency on the FIFO, in equivalent bytes."""
         start = delivered = self.now
         if work:
             backlog = self._backlog()
@@ -137,10 +149,11 @@ class Landscape:
             delivered = self._delivered_at(backlog + work)
             self._reserved_at = self.now
             self._reserved_work = backlog + work
-        return {"finish": delivered + compute, "compute_s": compute,
-                "transfer_s": delivered - self.now, "bytes": payload,
-                "operands": operands, "queue_wait_s": start - self.now,
-                "service_s": delivered - start}
+        return start, delivered
+
+    def next_transition(self):
+        """Next physical regime event for an idle simulation waiting for progress."""
+        return next((start for start, _, _ in self._phases if start > self.now), math.inf)
 
     def telemetry(self):
         """Public snapshot. Calendar dates and physical future completions are private."""
@@ -156,7 +169,7 @@ class Landscape:
         """Offline experiment metadata for reproduction, separate from telemetry."""
         return {"scenario": self.scenario, "variant": self.variant, "scale": self.scale,
                 "speeds": dict(self.speeds), "unit_s": self.unit_s,
-                "unit_definition": "scale * median(native kernel costs in seconds)",
+                "unit_definition": self._unit_definition,
                 "kernel_costs_s": dict(self.costs), "latency_equivalent_bytes": self.LATENCY_BYTES,
                 "compute_definition": "scale * kernel_cost_s / worker_speed",
                 "link": "bidirectional shared FIFO, replicated host inputs, no cache",

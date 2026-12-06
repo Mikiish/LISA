@@ -10,28 +10,33 @@ def _project(rows, matrix):
              for weight in weights] for row in rows]
 
 
-def _head(rows, wq, wk, wv):
+def _head(rows, wq, wk, wv, *, include_scores=False):
     q, k, v = (_project(rows, weight) for weight in (wq, wk, wv))
     scale = math.sqrt(wq.shape[0])
-    outputs = []
+    scores, weights, outputs = [], [], []
     for t, query in enumerate(q):
         logits = [math.fsum(x * y for x, y in zip(query, key, strict=True)) / scale
                   for key in k[:t + 1]]
         largest = max(logits)
         numerator = [math.exp(score - largest) for score in logits]
         denominator = math.fsum(numerator)
+        if include_scores:
+            scores.append(logits)
+            weights.append([p / denominator for p in numerator])
         outputs.append([
             math.fsum(p * value[j] for p, value in zip(numerator, v[:t + 1], strict=True)) / denominator
             for j in range(wv.shape[0])
         ])
-    return outputs, k, v
+    result = {"q": q, "keys": k, "values": v, "output": outputs}
+    if include_scores:
+        result.update(scores=scores, weights=weights)
+    return result
 
 
 def attention(fixture, run: str) -> list[list[float]]:
     """Evaluate every position of one head with a lower-triangular mask."""
     rows = [token.values for token in fixture.streams[run]]
-    outputs, _, _ = _head(rows, *(fixture.parameters[name] for name in ("Wq", "Wk", "Wv")))
-    return outputs
+    return _head(rows, *(fixture.parameters[name] for name in ("Wq", "Wk", "Wv")))["output"]
 
 
 def _rms_norm(rows, gain):
@@ -53,28 +58,40 @@ def _silu(x):
     return x * exp_x / (1 + exp_x)
 
 
-def block(fixture, run: str) -> dict[str, list[list[float]]]:
+def block(fixture, run: str, *, include_scores=False) -> dict[str, list[list[float]]]:
     """Evaluate the pre-norm block. Each entry holds one row per input position.
 
-    The keys/values entries are the complete KV matrices, including their
-    last row. Their first t rows are the expected cache at logical time t.
+    h0, h1, ... are the per-head outputs in concatenation order. h0.q,
+    h0.keys and h0.values are projections of the normalized rows. At logical
+    time t the cache contains the first t rows, and attention includes row t.
+    With include_scores, h0.scores and h0.weights have t + 1 entries in row t.
     """
     p = fixture.parameters
     tokens = [token.values for token in fixture.streams[run]]
     normalized = _rms_norm(tokens, p["gAttn"])
-    result = {}
-    for i in (0, 1):
-        output, keys, values = _head(normalized, p[f"Wq{i}"], p[f"Wk{i}"], p[f"Wv{i}"])
-        result[f"h{i}"] = output
-        result[f"h{i}.keys"] = keys
-        result[f"h{i}.values"] = values
+    result = {"norm_attn": normalized}
+    head_count = p["Wo"].shape[1] // p["Wv0"].shape[0]
+    head_outputs = []
+    for i in range(head_count):
+        head = _head(normalized, p[f"Wq{i}"], p[f"Wk{i}"], p[f"Wv{i}"], include_scores=include_scores)
+        head_outputs.append(head["output"])
+        result[f"h{i}"] = head["output"]
+        result.update({f"h{i}.{name}": values for name, values in head.items() if name != "output"})
 
-    heads = [a + b for a, b in zip(result["h0"], result["h1"], strict=True)]
-    residual = _add(tokens, _project(heads, p["Wo"]))
+    heads = [[x for row in rows for x in row] for rows in zip(*head_outputs, strict=True)]
+    if head_count == 4:
+        width = 2 * p["Wv0"].shape[0]
+        result["heads01"] = [row[:width] for row in heads]
+        result["heads23"] = [row[width:] for row in heads]
+    attention = _project(heads, p["Wo"])
+    residual = _add(tokens, attention)
     normalized = _rms_norm(residual, p["gMlp"])
     gates, up = (_project(normalized, p[name]) for name in ("Wgate", "Wup"))
-    hidden = [[_silu(g) * u for g, u in zip(gate_row, up_row, strict=True)]
-              for gate_row, up_row in zip(gates, up, strict=True)]
+    activated = [[_silu(g) for g in row] for row in gates]
+    hidden = [[a * u for a, u in zip(act_row, up_row, strict=True)]
+              for act_row, up_row in zip(activated, up, strict=True)]
     mlp = _project(hidden, p["Wdown"])
-    result.update(residual=residual, mlp=mlp, output=_add(residual, mlp))
+    result.update(heads=heads, attention=attention, residual=residual, norm_mlp=normalized,
+                  gate=gates, up=up, activated=activated, gated=hidden, mlp=mlp,
+                  output=_add(residual, mlp))
     return result

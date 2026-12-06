@@ -1,0 +1,136 @@
+component Head<D,K,V>
+    input x: f32[D]
+    param Wq: f32[K,D]
+    param Wk: f32[K,D]
+    param Wv: f32[V,D]
+    state keys: f32[t,K] = empty
+    state values: f32[t,V] = empty
+    port q: f32[K]
+    port k: f32[K]
+    port v: f32[V]
+    port prefix_k: f32[t+1,K]
+    port prefix_v: f32[t+1,V]
+    port scores: f32[t+1]
+    port weights: f32[t+1]
+    output output: f32[V]
+
+    on x(t, row)                     emit q(t, linear(row, Wq))
+    on x(t, row)                     emit k(t, linear(row, Wk))
+    on x(t, row)                     emit v(t, linear(row, Wv))
+    on k(t, row), keys(t, cache)     emit prefix_k(t, append(cache, row))
+    on prefix_k(t, ks)               emit keys(next(t), ks)
+    on v(t, row), values(t, cache)   emit prefix_v(t, append(cache, row))
+    on prefix_v(t, vs)               emit values(next(t), vs)
+    on q(t, query), prefix_k(t, ks)  emit scores(t, scaled_dot(query, ks))
+    on scores(t, s)                  emit weights(t, softmax(s))
+    on weights(t, p), prefix_v(t, vs) emit output(t, weighted_sum(p, vs))
+end
+
+component MultiHead4<D,K,V>
+    input x: f32[D]
+    param Wq0: f32[K,D]
+    param Wk0: f32[K,D]
+    param Wv0: f32[V,D]
+    param Wq1: f32[K,D]
+    param Wk1: f32[K,D]
+    param Wv1: f32[V,D]
+    param Wq2: f32[K,D]
+    param Wk2: f32[K,D]
+    param Wv2: f32[V,D]
+    param Wq3: f32[K,D]
+    param Wk3: f32[K,D]
+    param Wv3: f32[V,D]
+    param Wo: f32[D,4*V]
+    port y0: f32[V]
+    port y1: f32[V]
+    port y2: f32[V]
+    port y3: f32[V]
+    port heads01: f32[2*V]
+    port heads23: f32[2*V]
+    port heads: f32[4*V]
+    output output: f32[D]
+
+    instance h0 = Head<D,K,V>(x=x,Wq=Wq0,Wk=Wk0,Wv=Wv0) -> y0
+    instance h1 = Head<D,K,V>(x=x,Wq=Wq1,Wk=Wk1,Wv=Wv1) -> y1
+    instance h2 = Head<D,K,V>(x=x,Wq=Wq2,Wk=Wk2,Wv=Wv2) -> y2
+    instance h3 = Head<D,K,V>(x=x,Wq=Wq3,Wk=Wk3,Wv=Wv3) -> y3
+    on y0(t, a), y1(t, b)           emit heads01(t, concat(a, b))
+    on y2(t, a), y3(t, b)           emit heads23(t, concat(a, b))
+    on heads01(t, ab), heads23(t, cd) emit heads(t, concat(ab, cd))
+    on heads(t, h)                  emit output(t, linear(h, Wo))
+end
+
+component GatedMLP<D,F>
+    input x: f32[D]
+    param Wgate: f32[F,D]
+    param Wup: f32[F,D]
+    param Wdown: f32[D,F]
+    port gate: f32[F]
+    port up: f32[F]
+    port activated: f32[F]
+    port gated: f32[F]
+    output output: f32[D]
+
+    on x(t, row)                  emit gate(t, linear(row, Wgate))
+    on x(t, row)                  emit up(t, linear(row, Wup))
+    on gate(t, g)                 emit activated(t, silu(g))
+    on activated(t, a), up(t, u)  emit gated(t, mul(a, u))
+    on gated(t, h)                emit output(t, linear(h, Wdown))
+end
+
+component Block<D,K,V,F>
+    input x: f32[D]
+    param gAttn: f32[D]
+    param Wq0: f32[K,D]
+    param Wk0: f32[K,D]
+    param Wv0: f32[V,D]
+    param Wq1: f32[K,D]
+    param Wk1: f32[K,D]
+    param Wv1: f32[V,D]
+    param Wq2: f32[K,D]
+    param Wk2: f32[K,D]
+    param Wv2: f32[V,D]
+    param Wq3: f32[K,D]
+    param Wk3: f32[K,D]
+    param Wv3: f32[V,D]
+    param Wo: f32[D,4*V]
+    param gMlp: f32[D]
+    param Wgate: f32[F,D]
+    param Wup: f32[F,D]
+    param Wdown: f32[D,F]
+    port norm_attn: f32[D]
+    port attention: f32[D]
+    port residual: f32[D]
+    port norm_mlp: f32[D]
+    port feedforward: f32[D]
+    output output: f32[D]
+
+    on x(t, row)                          emit norm_attn(t, rms_norm(row, gAttn))
+    instance attn = MultiHead4<D,K,V>(x=norm_attn,Wq0=Wq0,Wk0=Wk0,Wv0=Wv0,Wq1=Wq1,Wk1=Wk1,Wv1=Wv1,Wq2=Wq2,Wk2=Wk2,Wv2=Wv2,Wq3=Wq3,Wk3=Wk3,Wv3=Wv3,Wo=Wo) -> attention
+    on x(t, row), attention(t, a)         emit residual(t, add(row, a))
+    on residual(t, r)                     emit norm_mlp(t, rms_norm(r, gMlp))
+    instance mlp = GatedMLP<D,F>(x=norm_mlp,Wgate=Wgate,Wup=Wup,Wdown=Wdown) -> feedforward
+    on residual(t, r), feedforward(t, m)  emit output(t, add(r, m))
+end
+
+input token: f32[8]
+param gAttn: f32[8]
+param Wq0: f32[3,8]
+param Wk0: f32[3,8]
+param Wv0: f32[2,8]
+param Wq1: f32[3,8]
+param Wk1: f32[3,8]
+param Wv1: f32[2,8]
+param Wq2: f32[3,8]
+param Wk2: f32[3,8]
+param Wv2: f32[2,8]
+param Wq3: f32[3,8]
+param Wk3: f32[3,8]
+param Wv3: f32[2,8]
+param Wo: f32[8,8]
+param gMlp: f32[8]
+param Wgate: f32[12,8]
+param Wup: f32[12,8]
+param Wdown: f32[8,12]
+output output: f32[8]
+instance block = Block<8,3,2,12>(x=token,gAttn=gAttn,Wq0=Wq0,Wk0=Wk0,Wv0=Wv0,Wq1=Wq1,Wk1=Wk1,Wv1=Wv1,Wq2=Wq2,Wk2=Wk2,Wv2=Wv2,Wq3=Wq3,Wk3=Wk3,Wv3=Wv3,Wo=Wo,gMlp=gMlp,Wgate=Wgate,Wup=Wup,Wdown=Wdown) -> output

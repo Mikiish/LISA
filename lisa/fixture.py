@@ -23,6 +23,18 @@ class Fixture:
                                          allow_nan=False).encode()).hexdigest()
 
 
+def four_streams(fixture):
+    """Reproduce the four cyclic shifts used for the five-token placement trials."""
+    if len(fixture.streams) != 1:
+        raise ValueError("--four-streams needs a fixture with one base stream")
+    tokens, = fixture.streams.values()
+    streams = {}
+    for i in range(4):
+        offset = i % len(tokens) if tokens else 0
+        streams[f"flow{i}"] = tokens[offset:] + tokens[:offset]
+    return Fixture(fixture.parameters, streams)
+
+
 def demo(program, length=5):
     """Reproducible, asymmetric matrices and inputs, local to the data plane."""
     rng = random.Random(731)

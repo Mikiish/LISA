@@ -2,6 +2,12 @@
 
 LISA exécute un bloc Transformer causal écrit en composants événementiels. Deux workers GGML CPU calculent les tenseurs. Sous WSL, le pilote local `gpt-oss:20b` sur la RX 7900 XTX peut choisir une priorité valable pour plusieurs activations.
 
+La [synthèse de la première exploration](docs/synthese-prototype.md) suit un token de son arrivée à sa sortie, tire le bilan des essais de placement et donne les points d’entrée du code pour en poursuivre l’analyse.
+
+Le [bloc à quatre têtes](examples/block-four.lisa) permet de distribuer les projections et de conserver les caches K/V dans les deux processus CPU. La commande `python3 -m lisa resident` exécute cinq tokens avec deux têtes par propriétaire. Le [protocole et les essais de placement](docs/resident-kv.md) décrivent comment comparer une requête déplacée et un préfixe exporté, puis reproduire l'expérience sur quatre flux.
+
+La [campagne H16 sur lien instable](docs/resident-h16.md) compare le débit de ce bloc, les appels à `gpt-oss:20b` et les transferts de caches aux politiques de localité et de fin estimée.
+
 ## Du composant au bloc
 
 Le [programme du bloc](examples/block.lisa) assemble deux instances de `Head`, chacune avec ses deux caches, dans `MultiHead2`, puis combine ce résultat avec un `GatedMLP` dans un bloc à deux résidus pré-normalisés. Les sorties des composants se raccordent directement aux ports du parent. L’inspection conserve l’instance qui a produit chaque règle. Pour les cinq tokens de la [fixture](examples/block-five.json), les workers exécutent 135 opérations. Les deux têtes utilisent l’ordre de concaténation h0, h1.
