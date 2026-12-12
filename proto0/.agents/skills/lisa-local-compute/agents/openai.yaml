@@ -1,0 +1,4 @@
+interface:
+  display_name: "Calcul local LISA"
+  short_description: "Tester le CPU, la RAM et le GPU AMD sous Linux"
+  default_prompt: "Utilise $lisa-local-compute pour vérifier les ressources accessibles au pipeline LISA sous Linux."

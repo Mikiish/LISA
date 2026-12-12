@@ -1,0 +1,5 @@
+{
+    "cmake.sourceDirectory": "${workspaceFolder}/native",
+    "cmake.buildDirectory": "${workspaceFolder}/build/native",
+    "cmake.configureOnOpen": false
+}
