@@ -5,7 +5,7 @@ description: Exécuter les commandes et tests LISA dans le sandbox Codex sous Ub
 
 # Exécuter une commande LISA sous Linux
 
-Depuis un terminal Ubuntu dans le dossier `proto0/`, lancer la commande avec Bash. Le répertoire du lanceur conserve son nom historique pour les scripts existants.
+Depuis un terminal Ubuntu à la racine du dépôt LISA, lancer la commande avec Bash. Le répertoire du lanceur conserve son nom historique pour les scripts existants.
 
 ```bash
 bash .agents/skills/lisa-wsl-sandbox/scripts/run.sh git status --short

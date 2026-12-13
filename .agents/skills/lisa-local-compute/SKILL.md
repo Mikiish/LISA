@@ -5,7 +5,7 @@ description: Vérifier les ressources CPU, RAM et GPU AMD accessibles à LISA so
 
 # Calcul local de LISA
 
-Depuis le dossier `proto0/`, exécuter la sonde dans le même contexte que le calcul prévu. Le profil de confinement peut modifier la visibilité des périphériques et les ressources disponibles.
+Depuis la racine du dépôt LISA, exécuter la sonde dans le même contexte que le calcul prévu. Le profil de confinement peut modifier la visibilité des périphériques et les ressources disponibles.
 
 ## Ubuntu natif
 

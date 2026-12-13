@@ -99,7 +99,7 @@ La suite de tests suspend momentanément un worker Linux pour imposer les deux o
 
 ## Piloter les workers CPU avec un modèle
 
-Le pilote utilise par défaut `gpt-oss:20b` via Ollama en effort `low`. Sous Ubuntu, démarrer Ollama avec ce modèle installé sur le service local `127.0.0.1:11434`. Le pilote et le contrôle de résidence en VRAM utilisent le client HTTP de Python. Les workers GGML calculent sur CPU. Pour tester séparément PyTorch ROCm sur une carte AMD, suivre la [procédure de calcul local](.agents/skills/lisa-local-compute/SKILL.md).
+Le pilote utilise par défaut `gpt-oss:20b` via Ollama en effort `low`. Sous Ubuntu, démarrer Ollama avec ce modèle installé sur le service local `127.0.0.1:11434`. Le pilote et le contrôle de résidence en VRAM utilisent le client HTTP de Python. Les workers GGML calculent sur CPU. Pour tester séparément PyTorch ROCm sur une carte AMD, suivre la [procédure de calcul local](../.agents/skills/lisa-local-compute/SKILL.md).
 
 Pour choisir un autre pilote local, consulter `ollama list` et passer son nom complet avec son étiquette à `--model`. Le pilote utilise Ollama pour les noms de forme `nom:étiquette` et Codex pour les noms sans étiquette. Il demande l’effort `low` à GPT-OSS et désactive la réflexion explicite pour les autres modèles Ollama. Les campagnes historiques utilisent toujours `gpt-oss:20b`.
 
